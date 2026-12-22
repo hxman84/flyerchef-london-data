@@ -1,95 +1,37 @@
-Gemini
-Agent
-New
-New chat
-Library
-Images
-Scheduled
-Students
-
-More
-New notebook
-Lawsuit Against Drew Johnson
-Encore Auctions Final Bid
-GitHub Workflow Setup
-NHL Betting Parlay
-Door Sweep Drill Bit
-Door Threshold Adjustment
-Smarters URL Update Issue
-Initial Greeting
-Rogers Save & Return Explained
-Portfolio Access Unavailable
-Pay my Enbridge and London hydro bills each month when they come in my Gmail Inbox
-Furnace Invoice Search
-Tivimate Companion Account Purchase
-Tesla FSD European Revenue Impact
-Casual Greeting
-Resale Opportunity Analysis
-Connected App Capabilities
-Boost vs Ensure for Weight Gain
-Galaxy Tab A11 vs. Fire HD 8
-Email Account Cleanup Process
-Work Brief Email Delivery
-Drew Johnson Lawsuit Notebook Export
-Memory Export Request
-Transferring Gemini Memory and History
-London Ontario Indoor Humidity Guide
-Automated Daily Portfolio Analysis
-Meridian Visa Platinum Cash Review
-Sharing Fortnite Crew on Xbox
-5-Day Household Dinner Plan
-Understanding Pilot Hole Instructions
-Infrared Light for Sinuses
-Winter Tires and Auto Insurance Coverage
-
-update-flyers
-
-Export
-
 name: Update London ON Grocery Flyers
 
 on:
-  # Runs every Thursday at 11:30 UTC:
-  #   - 6:30 AM EST (winter)
-  #   - 7:30 AM EDT (summer)
-  # This keeps the run in the 6:30-7:30 AM America/Toronto window year-round.
   schedule:
-    - cron: '30 11 * * 4'
-
-  # Allow manual triggers from the GitHub Actions tab
+    - cron: "30 11 * * 4"
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  fetch-and-publish:
+  update-flyers:
     runs-on: ubuntu-latest
-    env:
-      POSTAL_CODE: 'N6G'
-      OUTPUT_PATH: 'flyers-london.json'
 
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
-      - name: Fetch and normalize weekly flyers
+      - name: Fetch London ON flyers
         run: python3 fetch_flyers.py
 
-      - name: Commit updated flyers-london.json
+      - name: Commit and push updated JSON
         run: |
-          # Handles both the very first untracked file and subsequent updates
-          if [ -z "$(git status --porcelain flyers-london.json)" ]; then
-            echo "No changes in flyers-london.json — skipping commit."
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add flyers-london.json
-          git commit -m "chore: update weekly London ON flyers ($(date -u +'%Y-%m-%d'))"
-          git push
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Update weekly London ON flyers"
+            git push
+          fi
