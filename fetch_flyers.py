@@ -2,13 +2,22 @@
 """
 fetch_flyers.py — Weekly grocery flyer fetcher for London, ON (N6G).
 
-Pulls active flyers from Flipp's public JSON backend (backflipp.wishabi.com),
-filters to the 9 major London, ON grocery banners, deduplicates overlapping
-flyers/items, maps items into clean categories, and writes flyers-london.json
-using only the Python 3 standard library.
+Pulls active flyers from Flipp's JSON backends using only the Python 3 standard
+library, with automatic multi-endpoint fallback and a random 16-digit `sid`
+session parameter on every request:
 
-Note: This uses unofficial endpoints. Use gently (weekly cron is plenty) and
-verify compliance with applicable Terms of Service for non-personal use.
+  Primary flyer list/items:
+    https://dam.flippenterprise.net/api/flipp
+  Fallbacks:
+    https://backflipp.wishabi.com/flipp/data
+    https://backflipp.wishabi.com/flipp/flyers
+    https://backflipp.wishabi.com/flipp/items/search (per-store fallback)
+
+Filters to the 9 major London, ON grocery banners, deduplicates overlapping
+flyers/items, maps items into clean categories, and writes flyers-london.json.
+
+Note: These are unofficial endpoints that can change without notice. Keep usage
+gentle (a weekly Thursday cron is plenty) and respect applicable Terms of Service.
 """
 
 from __future__ import annotations
@@ -30,11 +39,15 @@ from typing import Any
 # Configuration
 # ---------------------------------------------------------------------------
 
-POSTAL_CODE = os.getenv("POSTAL_CODE", "N6G").strip().upper()
+# Full 6-character Canadian postal code (Medway / North London) works most reliably
+# with Flipp's API. Override via the POSTAL_CODE environment variable if needed.
+POSTAL_CODE = os.getenv("POSTAL_CODE", "N6G1A1").strip().upper().replace(" ", "")
 LOCALE = os.getenv("LOCALE", "en-ca")
 OUTPUT_PATH = Path(os.getenv("OUTPUT_PATH", "flyers-london.json"))
 
-BASE_URL = "https://backflipp.wishabi.com/flipp"
+PRIMARY_BASE_URL = "https://dam.flippenterprise.net/api/flipp"
+FALLBACK_BASE_URL = "https://backflipp.wishabi.com/flipp"
+
 REQUEST_TIMEOUT = 20
 MAX_RETRIES = 3
 MIN_DELAY_SEC = 0.8
@@ -42,10 +55,14 @@ MAX_DELAY_SEC = 1.6
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (compatible; FlyerChefLondonSync/1.0; "
-        "+https://github.com/example/flyerchef-sync)"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/json",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-CA,en;q=0.9",
+    "Origin": "https://flipp.com",
+    "Referer": "https://flipp.com/",
 }
 
 # Canonical store name -> lowercase substring aliases matched against Flipp's merchant name
@@ -140,6 +157,23 @@ CATEGORY_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
 # HTTP helpers
 # ---------------------------------------------------------------------------
 
+def make_sid() -> str:
+    """Generate a random 16-digit session ID string (required by Flipp APIs)."""
+    return str(random.randint(10**15, (10**16) - 1))
+
+
+def build_query(extra: dict[str, Any] | None = None) -> str:
+    """Build standard Flipp query string with locale, postal code, and fresh sid."""
+    params: dict[str, Any] = {
+        "locale": LOCALE,
+        "postal_code": POSTAL_CODE,
+        "sid": make_sid(),
+    }
+    if extra:
+        params.update(extra)
+    return urllib.parse.urlencode(params)
+
+
 def fetch_json(url: str) -> Any:
     """Fetch JSON with retries, exponential backoff, and friendly errors."""
     last_err: Exception | None = None
@@ -151,7 +185,7 @@ def fetch_json(url: str) -> Any:
                 return json.loads(raw)
         except urllib.error.HTTPError as exc:
             last_err = exc
-            # Retry only on rate-limit or transient server errors
+            # Retry only on rate-limit or transient server errors (never loop on 404)
             if exc.code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
                 sleep_s = (2 ** attempt) + random.uniform(0.2, 0.8)
                 print(
@@ -181,6 +215,121 @@ def fetch_json(url: str) -> Any:
 def polite_sleep() -> None:
     """Pause briefly between requests to avoid hammering Flipp's backend."""
     time.sleep(random.uniform(MIN_DELAY_SEC, MAX_DELAY_SEC))
+
+
+def fetch_flyers_list() -> tuple[list[dict[str, Any]] | None, str | None]:
+    """
+    Try candidate Flipp flyer-list endpoints in order.
+    Returns (list_of_raw_flyers, source_label) or (None, None) if all fail.
+    """
+    candidates = [
+        ("dam.flippenterprise.net/flyers", f"{PRIMARY_BASE_URL}/flyers?{build_query()}"),
+        ("backflipp.wishabi.com/data", f"{FALLBACK_BASE_URL}/data?{build_query()}"),
+        ("backflipp.wishabi.com/flyers", f"{FALLBACK_BASE_URL}/flyers?{build_query()}"),
+    ]
+
+    for label, url in candidates:
+        try:
+            print(f"[info] Trying flyer list endpoint: {label}")
+            payload = fetch_json(url)
+            raw_flyers = (
+                payload.get("flyers", payload)
+                if isinstance(payload, dict)
+                else payload
+            )
+            if isinstance(raw_flyers, list) and len(raw_flyers) > 0:
+                print(f"[info] Loaded {len(raw_flyers)} raw flyer(s) from {label}")
+                return raw_flyers, label
+            print(f"[warn] Endpoint {label} returned no flyer entries.", file=sys.stderr)
+        except Exception as exc:
+            print(f"[warn] Endpoint {label} failed ({url}): {exc}", file=sys.stderr)
+
+    return None, None
+
+
+def fetch_flyer_items(flyer_id: Any) -> list[dict[str, Any]]:
+    """Fetch items for a single flyer, trying dam.flippenterprise.net first."""
+    candidates = [
+        f"{PRIMARY_BASE_URL}/flyers/{flyer_id}?{build_query()}",
+        f"{FALLBACK_BASE_URL}/flyers/{flyer_id}?{build_query()}",
+    ]
+    last_err: Exception | None = None
+    for url in candidates:
+        try:
+            payload = fetch_json(url)
+            items = extract_items_from_flyer_payload(payload)
+            if items:
+                return items
+        except Exception as exc:
+            last_err = exc
+    if last_err:
+        raise last_err
+    return []
+
+
+def fetch_via_search_fallback() -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int]]:
+    """
+    Ultimate fallback if all flyer-list endpoints return 404/non-200:
+    query backflipp.wishabi.com/flipp/items/search per target store name.
+    """
+    print("[info] Falling back to per-store search on backflipp.wishabi.com/flipp/items/search...")
+    all_deals: list[dict[str, Any]] = []
+    seen_items: set[str] = set()
+    store_counts: dict[str, int] = {}
+    category_counts: dict[str, int] = {}
+
+    for canonical_store in TARGET_STORES:
+        polite_sleep()
+        url = f"{FALLBACK_BASE_URL}/items/search?{build_query({'q': canonical_store})}"
+        try:
+            payload = fetch_json(url)
+        except Exception as exc:
+            print(f"[warn] Search fallback failed for {canonical_store}: {exc}", file=sys.stderr)
+            continue
+
+        raw_items = payload.get("items", []) if isinstance(payload, dict) else []
+        kept = 0
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            matched = match_store(str(item.get("merchant_name") or item.get("merchant") or ""))
+            if matched != canonical_store:
+                continue
+
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+
+            price_num, price_display = parse_price(item)
+            valid_from = parse_iso_date(item.get("valid_from"))
+            valid_to = parse_iso_date(item.get("valid_to"))
+            category = map_category(name, item.get("category") or item.get("categories"))
+
+            dedup_key = normalize_item_key(canonical_store, name, price_display, valid_to)
+            if dedup_key in seen_items:
+                continue
+            seen_items.add(dedup_key)
+
+            all_deals.append({
+                "store": canonical_store,
+                "category": category,
+                "item": name,
+                "price": price_num,
+                "price_display": price_display,
+                "unit_info": str(item.get("post_price_text") or "").strip() or None,
+                "sale_story": str(item.get("sale_story") or "").strip() or None,
+                "valid_from": valid_from,
+                "valid_to": valid_to,
+                "flyer_id": item.get("flyer_id"),
+                "image_url": item.get("clean_image_url") or item.get("cutout_image_url") or None,
+            })
+            store_counts[canonical_store] = store_counts.get(canonical_store, 0) + 1
+            category_counts[category] = category_counts.get(category, 0) + 1
+            kept += 1
+
+        print(f"[info]  - {canonical_store} (search): kept {kept} deal(s)")
+
+    return all_deals, store_counts, category_counts
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +377,6 @@ def parse_price(item: dict[str, Any]) -> tuple[float | None, str]:
     if isinstance(price_raw, (int, float)):
         numeric = round(float(price_raw), 2)
     elif isinstance(price_raw, str):
-        # Try parsing numeric string like "4.99" or "$4.99"
         m = re.search(r"(\d+(?:\.\d{1,2})?)", price_raw.replace(",", ""))
         if m:
             numeric = round(float(m.group(1)), 2)
@@ -243,13 +391,11 @@ def parse_price(item: dict[str, Any]) -> tuple[float | None, str]:
             if m:
                 numeric = round(float(m.group(1)), 2)
 
-    # Build a readable display string preserving range/multi-buy context
     parts = [p for p in (pre, price_text or (f"${numeric:.2f}" if numeric is not None else ""), post) if p]
     display = " ".join(parts).strip()
     if not display:
         display = sale_story or "See Flyer"
 
-    # Normalize spacing like "$ 2.99" -> "$2.99"
     display = re.sub(r"\s+", " ", display).replace("$ ", "$")
     return numeric, display
 
@@ -277,7 +423,7 @@ def extract_items_from_flyer_payload(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, dict):
         items = payload.get("items")
         if isinstance(items, list):
-            return items
+            return [x for x in items if isinstance(x, dict)]
     elif isinstance(payload, list):
         return [x for x in payload if isinstance(x, dict)]
     return []
@@ -292,16 +438,19 @@ def select_best_flyers(raw_flyers: list[dict[str, Any]]) -> list[dict[str, Any]]
     grouped: dict[str, list[dict[str, Any]]] = {}
 
     for flyer in raw_flyers:
+        if not isinstance(flyer, dict):
+            continue
         merchant = flyer.get("merchant") or flyer.get("merchant_name") or ""
         canonical = match_store(merchant)
         if not canonical:
             continue
 
         categories = flyer.get("categories") or []
-        cat_text = " ".join(str(c).lower() for c in (categories if isinstance(categories, list) else [categories]))
+        cat_text = " ".join(
+            str(c).lower() for c in (categories if isinstance(categories, list) else [categories])
+        )
         name_text = str(flyer.get("name") or "").lower()
 
-        # Score flyers so the primary weekly grocery flyer wins ties
         score = 0
         if "grocer" in cat_text or "grocer" in name_text or "weekly" in name_text:
             score += 10
@@ -322,10 +471,8 @@ def select_best_flyers(raw_flyers: list[dict[str, Any]]) -> list[dict[str, Any]]
         grouped.setdefault(canonical, []).append(entry)
 
     selected: list[dict[str, Any]] = []
-    for store, flyers in grouped.items():
-        # Sort highest score first, then newest valid_from
+    for flyers in grouped.values():
         flyers.sort(key=lambda f: (f["score"], f["valid_from"] or ""), reverse=True)
-        # Keep the top primary flyer per store (plus a second only if dates differ cleanly)
         seen_ranges: set[tuple[str | None, str | None]] = set()
         for f in flyers:
             date_key = (f["valid_from"], f["valid_to"])
@@ -352,73 +499,72 @@ def normalize_item_key(store: str, name: str, price_display: str, valid_to: str 
 
 def main() -> int:
     print(f"[info] Fetching active flyers for postal code {POSTAL_CODE}...")
-    query = urllib.parse.urlencode({"postal_code": POSTAL_CODE, "locale": LOCALE})
-    flyers_url = f"{BASE_URL}/flyers?{query}"
-
-    flyers_payload = fetch_json(flyers_url)
-    raw_flyers = flyers_payload.get("flyers", flyers_payload) if isinstance(flyers_payload, dict) else flyers_payload
-    if not isinstance(raw_flyers, list):
-        print("[error] Unexpected flyers response shape from Flipp.", file=sys.stderr)
-        return 1
-
-    selected_flyers = select_best_flyers(raw_flyers)
-    print(f"[info] Matched {len(selected_flyers)} flyer(s) across target stores.")
-
     all_deals: list[dict[str, Any]] = []
-    seen_items: set[str] = set()
     category_counts: dict[str, int] = {}
     store_counts: dict[str, int] = {}
+    source_used = "flipp"
 
-    for flyer in selected_flyers:
-        polite_sleep()
-        fid = flyer["flyer_id"]
-        store = flyer["store"]
-        items_url = f"{BASE_URL}/flyers/{fid}?{query}"
+    raw_flyers, source_label = fetch_flyers_list()
+    if raw_flyers is not None:
+        source_used = source_label or "flipp"
+        selected_flyers = select_best_flyers(raw_flyers)
+        print(f"[info] Matched {len(selected_flyers)} flyer(s) across target stores.")
 
-        try:
-            items_payload = fetch_json(items_url)
-        except Exception as exc:
-            print(f"[warn] Skipping {store} flyer {fid}: {exc}", file=sys.stderr)
-            continue
-
-        raw_items = extract_items_from_flyer_payload(items_payload)
-        kept = 0
-        for item in raw_items:
-            name = str(item.get("name") or "").strip()
-            if not name:
+        seen_items: set[str] = set()
+        for flyer in selected_flyers:
+            polite_sleep()
+            fid = flyer["flyer_id"]
+            store = flyer["store"]
+            try:
+                raw_items = fetch_flyer_items(fid)
+            except Exception as exc:
+                print(f"[warn] Skipping {store} flyer {fid}: {exc}", file=sys.stderr)
                 continue
 
-            price_num, price_display = parse_price(item)
-            valid_from = parse_iso_date(item.get("valid_from")) or flyer["valid_from"]
-            valid_to = parse_iso_date(item.get("valid_to")) or flyer["valid_to"]
-            category = map_category(name, item.get("category") or item.get("categories"))
+            kept = 0
+            for item in raw_items:
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
 
-            dedup_key = normalize_item_key(store, name, price_display, valid_to)
-            if dedup_key in seen_items:
-                continue
-            seen_items.add(dedup_key)
+                price_num, price_display = parse_price(item)
+                valid_from = parse_iso_date(item.get("valid_from")) or flyer["valid_from"]
+                valid_to = parse_iso_date(item.get("valid_to")) or flyer["valid_to"]
+                category = map_category(name, item.get("category") or item.get("categories"))
 
-            deal = {
-                "store": store,
-                "category": category,
-                "item": name,
-                "price": price_num,
-                "price_display": price_display,
-                "unit_info": str(item.get("post_price_text") or "").strip() or None,
-                "sale_story": str(item.get("sale_story") or "").strip() or None,
-                "valid_from": valid_from,
-                "valid_to": valid_to,
-                "flyer_id": fid,
-                "image_url": item.get("cutout_image_url") or item.get("clean_image_url") or None,
-            }
-            all_deals.append(deal)
-            category_counts[category] = category_counts.get(category, 0) + 1
-            store_counts[store] = store_counts.get(store, 0) + 1
-            kept += 1
+                dedup_key = normalize_item_key(store, name, price_display, valid_to)
+                if dedup_key in seen_items:
+                    continue
+                seen_items.add(dedup_key)
 
-        print(f"[info]  - {store} (flyer {fid}): kept {kept} unique deal(s)")
+                all_deals.append({
+                    "store": store,
+                    "category": category,
+                    "item": name,
+                    "price": price_num,
+                    "price_display": price_display,
+                    "unit_info": str(item.get("post_price_text") or "").strip() or None,
+                    "sale_story": str(item.get("sale_story") or "").strip() or None,
+                    "valid_from": valid_from,
+                    "valid_to": valid_to,
+                    "flyer_id": fid,
+                    "image_url": item.get("cutout_image_url") or item.get("clean_image_url") or None,
+                })
+                category_counts[category] = category_counts.get(category, 0) + 1
+                store_counts[store] = store_counts.get(store, 0) + 1
+                kept += 1
 
-    # Sort cleanly by store, category, then numeric price (missing prices last)
+            print(f"[info]  - {store} (flyer {fid}): kept {kept} unique deal(s)")
+
+    # If flyer-list endpoints all failed or yielded zero deals, use search fallback
+    if not all_deals:
+        all_deals, store_counts, category_counts = fetch_via_search_fallback()
+        source_used = "backflipp.wishabi.com/items/search"
+
+    if not all_deals:
+        print("[error] No deals retrieved from any Flipp endpoint.", file=sys.stderr)
+        return 1
+
     all_deals.sort(
         key=lambda d: (
             d["store"],
@@ -431,7 +577,7 @@ def main() -> int:
     output = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "postal_code": POSTAL_CODE,
-        "source": "flipp",
+        "source": source_used,
         "total_deals": len(all_deals),
         "stores": dict(sorted(store_counts.items())),
         "categories": dict(sorted(category_counts.items())),
@@ -440,7 +586,7 @@ def main() -> int:
 
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_PATH.write_text(json.dumps(output, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"[info] Wrote {len(all_deals)} total deals to {OUTPUT_PATH}")
+    print(f"[info] Wrote {len(all_deals)} total deals to {OUTPUT_PATH} (source: {source_used})")
     return 0
 
 
